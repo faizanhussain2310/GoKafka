@@ -1,0 +1,26 @@
+# Compiled binaries
+bin/
+
+# Partition log data (runtime data, not source)
+data/
+test-data/
+*.log
+
+# Go test cache and build artifacts
+*.test
+*.out
+
+# Environment and secrets
+.env
+*.env
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Agent / IDE config
+.claude/
+.idea/
+.vscode/
+*.swp
+*.swo

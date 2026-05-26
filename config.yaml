@@ -1,0 +1,19 @@
+broker:
+  id: 0
+  host: localhost
+  port: 9092
+  data_dir: ./data
+
+log:
+  level: info
+  segment_bytes: 1073741824  # 1 GB
+  retention_ms: 604800000    # 7 days
+  retention_bytes: -1        # Unlimited
+
+network:
+  listen_addr: localhost:9092
+  max_request_size: 104857600  # 100 MB
+
+replication:
+  factor: 1
+  min_isr: 1

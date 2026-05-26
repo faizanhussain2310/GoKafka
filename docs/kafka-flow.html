@@ -1,0 +1,1099 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Kafka Broker — Internal Flow Visualization</title>
+<style>
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+:root {
+  --bg:       #0d1117;
+  --bg2:      #161b22;
+  --bg3:      #21262d;
+  --border:   #30363d;
+  --text:     #e6edf3;
+  --muted:    #8b949e;
+  --net:      #3b82f6;
+  --broker:   #f59e0b;
+  --storage:  #10b981;
+  --index:    #06b6d4;
+  --coord:    #a78bfa;
+  --danger:   #f87171;
+  --good:     #34d399;
+  --arrow:    #6e7681;
+}
+
+body {
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', monospace;
+  background: var(--bg);
+  color: var(--text);
+  display: flex;
+  height: 100vh;
+  overflow: hidden;
+}
+
+/* ── Sidebar ───────────────────────────────────────────── */
+nav {
+  width: 200px;
+  min-width: 200px;
+  background: var(--bg2);
+  border-right: 1px solid var(--border);
+  padding: 16px 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  overflow-y: auto;
+}
+nav h1 {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 1.5px;
+  text-transform: uppercase;
+  color: var(--muted);
+  padding: 0 16px 12px;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 8px;
+}
+nav button {
+  background: none;
+  border: none;
+  color: var(--muted);
+  text-align: left;
+  padding: 8px 16px;
+  cursor: pointer;
+  font-size: 13px;
+  border-left: 3px solid transparent;
+  transition: all 0.15s;
+  font-family: inherit;
+}
+nav button:hover { color: var(--text); background: var(--bg3); }
+nav button.active { color: var(--text); border-left-color: var(--net); background: var(--bg3); }
+
+/* ── Main content ─────────────────────────────────────── */
+main {
+  flex: 1;
+  overflow-y: auto;
+  padding: 32px;
+}
+section { display: none; }
+section.active { display: block; }
+
+h2 { font-size: 22px; font-weight: 700; margin-bottom: 8px; }
+h3 { font-size: 15px; font-weight: 600; margin: 24px 0 10px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.5px; }
+p  { font-size: 14px; line-height: 1.7; color: var(--muted); margin-bottom: 12px; }
+
+/* ── Legend chips ─────────────────────────────────────── */
+.legend { display: flex; gap: 12px; flex-wrap: wrap; margin-bottom: 24px; }
+.chip { display: flex; align-items: center; gap: 6px; font-size: 12px; }
+.dot  { width: 10px; height: 10px; border-radius: 50%; }
+
+/* ── Boxes / flow nodes ───────────────────────────────── */
+.flow { display: flex; flex-direction: column; gap: 0; }
+.step {
+  display: flex;
+  align-items: flex-start;
+  gap: 16px;
+  padding: 16px 0;
+  border-left: 2px solid var(--border);
+  margin-left: 20px;
+  padding-left: 24px;
+  position: relative;
+}
+.step::before {
+  content: attr(data-n);
+  position: absolute;
+  left: -14px;
+  top: 18px;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  background: var(--bg3);
+  border: 2px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--muted);
+}
+.step.net::before  { border-color: var(--net);     color: var(--net); }
+.step.broker::before { border-color: var(--broker); color: var(--broker); }
+.step.storage::before { border-color: var(--storage); color: var(--storage); }
+.step.index::before  { border-color: var(--index); color: var(--index); }
+
+.box {
+  border-radius: 8px;
+  padding: 12px 16px;
+  border: 1px solid var(--border);
+  flex: 1;
+}
+.box.net     { border-color: var(--net);     background: rgba(59,130,246,.06); }
+.box.broker  { border-color: var(--broker);  background: rgba(245,158,11,.06); }
+.box.storage { border-color: var(--storage); background: rgba(16,185,129,.06); }
+.box.index   { border-color: var(--index);   background: rgba(6,182,212,.06);  }
+.box.coord   { border-color: var(--coord);   background: rgba(167,139,250,.06);}
+
+.box-title { font-size: 12px; font-weight: 700; margin-bottom: 6px; }
+.box.net    .box-title { color: var(--net); }
+.box.broker .box-title { color: var(--broker); }
+.box.storage .box-title { color: var(--storage); }
+.box.index  .box-title { color: var(--index); }
+.box.coord  .box-title { color: var(--coord); }
+
+.box pre {
+  font-size: 12px;
+  color: var(--text);
+  white-space: pre-wrap;
+  font-family: 'SF Mono', 'Fira Code', monospace;
+  line-height: 1.5;
+}
+.box ul { font-size: 13px; color: var(--muted); padding-left: 16px; }
+.box ul li { margin: 3px 0; }
+.box ul li strong { color: var(--text); }
+
+/* ── File layout ──────────────────────────────────────── */
+.file-layout { display: flex; flex-direction: column; gap: 3px; font-size: 12px; font-family: monospace; margin: 12px 0; }
+.byte-row { display: flex; align-items: stretch; border-radius: 4px; overflow: hidden; }
+.byte-label { width: 120px; min-width: 120px; padding: 6px 10px; font-size: 11px; color: var(--muted); background: var(--bg3); display: flex; align-items: center; border-right: 1px solid var(--border); }
+.byte-val { flex: 1; padding: 6px 12px; display: flex; align-items: center; gap: 8px; }
+.byte-val .desc { color: var(--muted); font-size: 11px; }
+.byte-new  { background: rgba(16,185,129,.12);  border: 1px solid rgba(16,185,129,.3); }
+.byte-idx  { background: rgba(6,182,212,.12);   border: 1px solid rgba(6,182,212,.3);  }
+.byte-log  { background: rgba(59,130,246,.12);  border: 1px solid rgba(59,130,246,.3); }
+.byte-zero { background: var(--bg3); border: 1px solid var(--border); color: var(--muted); }
+
+/* ── State machine ────────────────────────────────────── */
+.states { display: flex; align-items: center; gap: 0; flex-wrap: wrap; }
+.state {
+  padding: 10px 18px;
+  border-radius: 8px;
+  border: 2px solid var(--coord);
+  background: rgba(167,139,250,.08);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--coord);
+  position: relative;
+}
+.state-arrow {
+  padding: 0 8px;
+  color: var(--arrow);
+  font-size: 20px;
+  display: flex;
+  align-items: center;
+}
+.state-label { font-size: 10px; color: var(--muted); text-align: center; margin-top: 4px; }
+
+/* ── Binary search viz ────────────────────────────────── */
+.bsearch { display: flex; flex-direction: column; gap: 12px; }
+.array-row { display: flex; gap: 4px; align-items: center; }
+.cell {
+  width: 64px; height: 48px;
+  border-radius: 6px;
+  border: 2px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-family: monospace;
+  transition: all 0.2s;
+  background: var(--bg3);
+}
+.cell .cidx { font-size: 9px; color: var(--muted); }
+.cell .cval { font-weight: 700; color: var(--text); }
+.cell.mid   { border-color: var(--broker); background: rgba(245,158,11,.15); }
+.cell.left  { border-color: var(--net);    background: rgba(59,130,246,.10); }
+.cell.right { border-color: var(--index);  background: rgba(6,182,212,.10);  }
+.cell.found { border-color: var(--good);   background: rgba(52,211,153,.15); }
+.cell.gone  { opacity: 0.3; }
+
+.bs-controls { display: flex; gap: 10px; align-items: center; }
+.bs-btn {
+  padding: 6px 14px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg3);
+  color: var(--text);
+  cursor: pointer;
+  font-size: 13px;
+  font-family: inherit;
+}
+.bs-btn:hover { background: var(--bg2); border-color: var(--index); color: var(--index); }
+.bs-log { font-size: 12px; color: var(--muted); font-family: monospace; background: var(--bg2); border: 1px solid var(--border); border-radius: 6px; padding: 12px; max-height: 140px; overflow-y: auto; }
+
+/* ── Arch diagram SVG ─────────────────────────────────── */
+.arch-wrap { background: var(--bg2); border: 1px solid var(--border); border-radius: 12px; padding: 24px; overflow-x: auto; }
+
+/* ── Two column ───────────────────────────────────────── */
+.cols { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+@media (max-width: 900px) { .cols { grid-template-columns: 1fr; } }
+
+/* ── Callout ──────────────────────────────────────────── */
+.callout {
+  border-left: 4px solid var(--broker);
+  background: rgba(245,158,11,.06);
+  border-radius: 0 8px 8px 0;
+  padding: 12px 16px;
+  margin: 12px 0;
+  font-size: 13px;
+  color: var(--muted);
+}
+.callout strong { color: var(--text); }
+.callout.good { border-color: var(--good);  background: rgba(52,211,153,.06);  }
+.callout.bad  { border-color: var(--danger); background: rgba(248,113,113,.06); }
+.callout.info { border-color: var(--index);  background: rgba(6,182,212,.06);   }
+
+tag { display: inline-block; font-size: 10px; font-weight: 700; padding: 2px 6px; border-radius: 4px; margin-right: 4px; vertical-align: middle; }
+tag.bug  { background: rgba(248,113,113,.2); color: var(--danger); }
+tag.fix  { background: rgba(52,211,153,.2);  color: var(--good); }
+tag.gap  { background: rgba(245,158,11,.2);  color: var(--broker); }
+tag.new  { background: rgba(6,182,212,.2);   color: var(--index); }
+
+hr.div { border: none; border-top: 1px solid var(--border); margin: 24px 0; }
+</style>
+</head>
+<body>
+
+<nav>
+  <h1>Kafka Broker</h1>
+  <button class="active" onclick="show('arch')">🏗  Architecture</button>
+  <button onclick="show('write')">✍  Write Path</button>
+  <button onclick="show('read')">📖  Read Path (Fetch)</button>
+  <button onclick="show('storage')">💾  Storage Layout</button>
+  <button onclick="show('index')">🔍  Index Operations</button>
+  <button onclick="show('consumer')">👥  Consumer Groups</button>
+</nav>
+
+<main>
+
+<!-- ═══════════════════════════════ ARCHITECTURE ═══════════════════════════ -->
+<section id="arch" class="active">
+  <h2>Broker Architecture</h2>
+  <p>All 14 Kafka APIs flow through the same network → broker → storage pipeline.</p>
+
+  <div class="legend">
+    <div class="chip"><div class="dot" style="background:var(--net)"></div> Network</div>
+    <div class="chip"><div class="dot" style="background:var(--broker)"></div> Broker logic</div>
+    <div class="chip"><div class="dot" style="background:var(--coord)"></div> Coordinator</div>
+    <div class="chip"><div class="dot" style="background:var(--storage)"></div> Storage</div>
+    <div class="chip"><div class="dot" style="background:var(--index)"></div> Index</div>
+  </div>
+
+  <div class="arch-wrap">
+    <svg viewBox="0 0 820 620" xmlns="http://www.w3.org/2000/svg" style="width:100%;max-width:820px;display:block;margin:auto">
+      <defs>
+        <marker id="arr" markerWidth="8" markerHeight="6" refX="6" refY="3" orient="auto">
+          <polygon points="0 0, 8 3, 0 6" fill="#6e7681"/>
+        </marker>
+        <marker id="arr-b" markerWidth="8" markerHeight="6" refX="6" refY="3" orient="auto">
+          <polygon points="0 0, 8 3, 0 6" fill="#f59e0b"/>
+        </marker>
+        <marker id="arr-g" markerWidth="8" markerHeight="6" refX="6" refY="3" orient="auto">
+          <polygon points="0 0, 8 3, 0 6" fill="#10b981"/>
+        </marker>
+      </defs>
+
+      <!-- NETWORK LAYER -->
+      <rect x="10" y="10" width="800" height="110" rx="10" fill="rgba(59,130,246,.06)" stroke="#3b82f6" stroke-width="1.5"/>
+      <text x="22" y="30" fill="#3b82f6" font-size="11" font-weight="700" font-family="monospace">NETWORK  internal/network/</text>
+
+      <rect x="30" y="40" width="180" height="68" rx="8" fill="rgba(59,130,246,.12)" stroke="#3b82f6" stroke-width="1"/>
+      <text x="120" y="64" fill="#e6edf3" font-size="12" font-weight="600" text-anchor="middle" font-family="monospace">server.go</text>
+      <text x="120" y="80" fill="#8b949e" font-size="10" text-anchor="middle" font-family="monospace">acceptLoop()</text>
+      <text x="120" y="94" fill="#8b949e" font-size="10" text-anchor="middle" font-family="monospace">TCP :9092</text>
+
+      <rect x="240" y="40" width="220" height="68" rx="8" fill="rgba(59,130,246,.12)" stroke="#3b82f6" stroke-width="1"/>
+      <text x="350" y="60" fill="#e6edf3" font-size="12" font-weight="600" text-anchor="middle" font-family="monospace">connection.go</text>
+      <text x="350" y="76" fill="#8b949e" font-size="10" text-anchor="middle" font-family="monospace">Handle() — goroutine/conn</text>
+      <text x="350" y="90" fill="#8b949e" font-size="10" text-anchor="middle" font-family="monospace">read 4-byte len → read body</text>
+      <text x="350" y="104" fill="#8b949e" font-size="10" text-anchor="middle" font-family="monospace">30s read/write deadline</text>
+
+      <rect x="490" y="40" width="300" height="68" rx="8" fill="rgba(59,130,246,.12)" stroke="#3b82f6" stroke-width="1"/>
+      <text x="640" y="60" fill="#e6edf3" font-size="12" font-weight="600" text-anchor="middle" font-family="monospace">protocol/</text>
+      <text x="640" y="76" fill="#8b949e" font-size="10" text-anchor="middle" font-family="monospace">types.go  request.go  api/*.go</text>
+      <text x="640" y="90" fill="#8b949e" font-size="10" text-anchor="middle" font-family="monospace">binary decode/encode, varint, CRC</text>
+      <text x="640" y="104" fill="#8b949e" font-size="10" text-anchor="middle" font-family="monospace">14 API request/response structs</text>
+
+      <line x1="210" y1="74" x2="238" y2="74" stroke="#6e7681" stroke-width="1.5" marker-end="url(#arr)"/>
+      <line x1="460" y1="74" x2="488" y2="74" stroke="#6e7681" stroke-width="1.5" marker-end="url(#arr)"/>
+
+      <!-- BROKER LAYER -->
+      <rect x="10" y="140" width="800" height="120" rx="10" fill="rgba(245,158,11,.05)" stroke="#f59e0b" stroke-width="1.5"/>
+      <text x="22" y="160" fill="#f59e0b" font-size="11" font-weight="700" font-family="monospace">BROKER  internal/broker/</text>
+
+      <rect x="30" y="170" width="240" height="76" rx="8" fill="rgba(245,158,11,.12)" stroke="#f59e0b" stroke-width="1"/>
+      <text x="150" y="190" fill="#e6edf3" font-size="12" font-weight="600" text-anchor="middle" font-family="monospace">handler.go</text>
+      <text x="150" y="206" fill="#8b949e" font-size="10" text-anchor="middle" font-family="monospace">HandleRequest() switch apiKey</text>
+      <text x="150" y="220" fill="#8b949e" font-size="10" text-anchor="middle" font-family="monospace">handleProduce  handleFetch</text>
+      <text x="150" y="234" fill="#8b949e" font-size="10" text-anchor="middle" font-family="monospace">handleMetadata  +11 more</text>
+
+      <rect x="290" y="170" width="155" height="76" rx="8" fill="rgba(245,158,11,.08)" stroke="#f59e0b" stroke-width="1"/>
+      <text x="367" y="190" fill="#e6edf3" font-size="12" font-weight="600" text-anchor="middle" font-family="monospace">offset_manager</text>
+      <text x="367" y="206" fill="#8b949e" font-size="10" text-anchor="middle" font-family="monospace">consumer-offsets.wal</text>
+      <text x="367" y="220" fill="#8b949e" font-size="10" text-anchor="middle" font-family="monospace">CommitOffset</text>
+      <text x="367" y="234" fill="#8b949e" font-size="10" text-anchor="middle" font-family="monospace">FetchOffset</text>
+
+      <rect x="460" y="170" width="155" height="76" rx="8" fill="rgba(245,158,11,.08)" stroke="#f59e0b" stroke-width="1"/>
+      <text x="537" y="190" fill="#e6edf3" font-size="12" font-weight="600" text-anchor="middle" font-family="monospace">producer_state</text>
+      <text x="537" y="206" fill="#8b949e" font-size="10" text-anchor="middle" font-family="monospace">idempotent dedup</text>
+      <text x="537" y="220" fill="#8b949e" font-size="10" text-anchor="middle" font-family="monospace">producerID→</text>
+      <text x="537" y="234" fill="#8b949e" font-size="10" text-anchor="middle" font-family="monospace">  lastSeqNum</text>
+
+      <rect x="630" y="170" width="160" height="76" rx="8" fill="rgba(167,139,250,.10)" stroke="#a78bfa" stroke-width="1"/>
+      <text x="710" y="190" fill="#e6edf3" font-size="12" font-weight="600" text-anchor="middle" font-family="monospace">controller</text>
+      <text x="710" y="206" fill="#8b949e" font-size="10" text-anchor="middle" font-family="monospace">broker health</text>
+      <text x="710" y="220" fill="#8b949e" font-size="10" text-anchor="middle" font-family="monospace">ISR election</text>
+      <text x="710" y="234" fill="#8b949e" font-size="10" text-anchor="middle" font-family="monospace">LeaderAndIsr</text>
+
+      <!-- COORDINATOR -->
+      <rect x="10" y="280" width="390" height="80" rx="10" fill="rgba(167,139,250,.06)" stroke="#a78bfa" stroke-width="1.5"/>
+      <text x="22" y="300" fill="#a78bfa" font-size="11" font-weight="700" font-family="monospace">COORDINATOR  internal/coordinator/</text>
+      <text x="205" y="325" fill="#8b949e" font-size="11" text-anchor="middle" font-family="monospace">Group state machine: Empty → PreparingRebalance</text>
+      <text x="205" y="341" fill="#8b949e" font-size="11" text-anchor="middle" font-family="monospace">→ CompletingRebalance → Stable → Dead</text>
+
+      <!-- TOPIC/PARTITION -->
+      <rect x="420" y="280" width="390" height="80" rx="10" fill="rgba(16,185,129,.06)" stroke="#10b981" stroke-width="1.5"/>
+      <text x="432" y="300" fill="#10b981" font-size="11" font-weight="700" font-family="monospace">TOPIC/PARTITION  internal/topic/</text>
+      <text x="615" y="322" fill="#8b949e" font-size="11" text-anchor="middle" font-family="monospace">partition.go: ISR tracking, highWatermark</text>
+      <text x="615" y="338" fill="#8b949e" font-size="11" text-anchor="middle" font-family="monospace">manager.go: topic registry, topics.json</text>
+
+      <!-- STORAGE LAYER -->
+      <rect x="10" y="382" width="800" height="220" rx="10" fill="rgba(16,185,129,.04)" stroke="#10b981" stroke-width="1.5"/>
+      <text x="22" y="402" fill="#10b981" font-size="11" font-weight="700" font-family="monospace">STORAGE  internal/storage/</text>
+
+      <!-- Log -->
+      <rect x="30" y="414" width="200" height="174" rx="8" fill="rgba(16,185,129,.10)" stroke="#10b981" stroke-width="1"/>
+      <text x="130" y="434" fill="#e6edf3" font-size="12" font-weight="600" text-anchor="middle" font-family="monospace">log.go</text>
+      <text x="130" y="452" fill="#8b949e" font-size="10" text-anchor="middle" font-family="monospace">Append()   Read()</text>
+      <text x="130" y="466" fill="#8b949e" font-size="10" text-anchor="middle" font-family="monospace">findSegment() binary search</text>
+      <text x="130" y="480" fill="#8b949e" font-size="10" text-anchor="middle" font-family="monospace">retentionLoop() goroutine</text>
+      <text x="130" y="494" fill="#8b949e" font-size="10" text-anchor="middle" font-family="monospace">CleanupOldSegments()</text>
+      <text x="130" y="508" fill="#8b949e" font-size="10" text-anchor="middle" font-family="monospace">Truncate() → TruncateToOffset</text>
+      <text x="130" y="522" fill="#8b949e" font-size="10" text-anchor="middle" font-family="monospace">LEO() nextOffset</text>
+      <text x="130" y="536" fill="#8b949e" font-size="10" text-anchor="middle" font-family="monospace">LogStartOffset()</text>
+      <text x="130" y="560" fill="#e6edf3" font-size="10" text-anchor="middle" font-family="monospace">[Seg0][Seg1]...[ActiveSeg]</text>
+      <line x1="30" y1="552" x2="230" y2="552" stroke="#10b981" stroke-width="0.5" stroke-dasharray="4"/>
+
+      <!-- Segment -->
+      <rect x="250" y="414" width="200" height="174" rx="8" fill="rgba(16,185,129,.10)" stroke="#10b981" stroke-width="1"/>
+      <text x="350" y="434" fill="#e6edf3" font-size="12" font-weight="600" text-anchor="middle" font-family="monospace">segment.go</text>
+      <text x="350" y="452" fill="#8b949e" font-size="10" text-anchor="middle" font-family="monospace">Append() — Write to .log</text>
+      <text x="350" y="466" fill="#8b949e" font-size="10" text-anchor="middle" font-family="monospace">Read() — index.Lookup +</text>
+      <text x="350" y="480" fill="#8b949e" font-size="10" text-anchor="middle" font-family="monospace">  forward scan ReadAt</text>
+      <text x="350" y="494" fill="#8b949e" font-size="10" text-anchor="middle" font-family="monospace">TruncateToOffset()</text>
+      <text x="350" y="508" fill="#8b949e" font-size="10" text-anchor="middle" font-family="monospace">CreatedAt() — retention</text>
+      <text x="350" y="540" fill="#3b82f6" font-size="10" text-anchor="middle" font-family="monospace">.log file (O_RDWR|O_APPEND)</text>
+
+      <!-- Index -->
+      <rect x="470" y="414" width="160" height="174" rx="8" fill="rgba(6,182,212,.10)" stroke="#06b6d4" stroke-width="1"/>
+      <text x="550" y="434" fill="#e6edf3" font-size="12" font-weight="600" text-anchor="middle" font-family="monospace">index.go</text>
+      <text x="550" y="452" fill="#8b949e" font-size="10" text-anchor="middle" font-family="monospace">Index (offset→pos)</text>
+      <text x="550" y="466" fill="#8b949e" font-size="10" text-anchor="middle" font-family="monospace">8-byte header (count)</text>
+      <text x="550" y="480" fill="#8b949e" font-size="10" text-anchor="middle" font-family="monospace">Lookup() binary search</text>
+      <text x="550" y="494" fill="#8b949e" font-size="10" text-anchor="middle" font-family="monospace">TruncateTo() bin search</text>
+      <line x1="470" y1="508" x2="630" y2="508" stroke="#06b6d4" stroke-width="0.5" stroke-dasharray="4"/>
+      <text x="550" y="524" fill="#8b949e" font-size="10" text-anchor="middle" font-family="monospace">TimeIndex (ts→offset)</text>
+      <text x="550" y="538" fill="#8b949e" font-size="10" text-anchor="middle" font-family="monospace">Lookup() binary search</text>
+      <text x="550" y="552" fill="#8b949e" font-size="10" text-anchor="middle" font-family="monospace">TruncateTo()</text>
+      <text x="550" y="575" fill="#06b6d4" font-size="10" text-anchor="middle" font-family="monospace">.index + .timeindex (O_RDWR)</text>
+
+      <!-- record.go -->
+      <rect x="650" y="414" width="145" height="80" rx="8" fill="rgba(16,185,129,.10)" stroke="#10b981" stroke-width="1"/>
+      <text x="722" y="434" fill="#e6edf3" font-size="12" font-weight="600" text-anchor="middle" font-family="monospace">record.go</text>
+      <text x="722" y="450" fill="#8b949e" font-size="10" text-anchor="middle" font-family="monospace">RecordBatch struct</text>
+      <text x="722" y="464" fill="#8b949e" font-size="10" text-anchor="middle" font-family="monospace">DecodeRecordBatch()</text>
+      <text x="722" y="478" fill="#8b949e" font-size="10" text-anchor="middle" font-family="monospace">EncodeRecordBatch()</text>
+
+      <!-- Arrows between layers -->
+      <line x1="350" y1="108" x2="200" y2="140" stroke="#6e7681" stroke-width="1.5" marker-end="url(#arr)" stroke-dasharray="4"/>
+      <line x1="200" y1="246" x2="200" y2="280" stroke="#f59e0b" stroke-width="1.5" marker-end="url(#arr-b)"/>
+      <line x1="615" y1="246" x2="615" y2="280" stroke="#f59e0b" stroke-width="1.5" marker-end="url(#arr-b)"/>
+      <line x1="615" y1="360" x2="400" y2="382" stroke="#10b981" stroke-width="1.5" marker-end="url(#arr-g)"/>
+    </svg>
+  </div>
+</section>
+
+<!-- ═══════════════════════════════ WRITE PATH ═══════════════════════════════ -->
+<section id="write">
+  <h2>Write Path — ProduceRequest to Disk</h2>
+  <p>One <code>kafka-console-producer</code> line = one ProduceRequest = one RecordBatch written to <code>.log</code>.</p>
+
+  <div class="flow">
+    <div class="step net" data-n="1">
+      <div class="box net">
+        <div class="box-title">network/connection.go — Handle()</div>
+        <pre>// TCP frame: [4-byte length][request bytes]
+n := binary.Read(conn, 4) → totalLen
+body := io.ReadFull(conn, totalLen)
+// 30-second deadline reset on each frame
+conn.SetDeadline(time.Now().Add(30 * time.Second))</pre>
+      </div>
+    </div>
+
+    <div class="step net" data-n="2">
+      <div class="box net">
+        <div class="box-title">protocol/request.go — DecodeRequestHeader()</div>
+        <pre>// Wire: [apiKey:2][apiVersion:2][correlationID:4][clientID:string]
+apiKey       = 0   // Produce
+correlationID = 42  // echoed back in response for pipelining</pre>
+      </div>
+    </div>
+
+    <div class="step broker" data-n="3">
+      <div class="box broker">
+        <div class="box-title">broker/handler.go — HandleRequest() → handleProduce()</div>
+        <pre>switch req.Header.APIKey {
+case api.Produce:  h.handleProduce(ctx, req)
+case api.Fetch:    h.handleFetch(ctx, req)
+// ...14 cases
+}</pre>
+      </div>
+    </div>
+
+    <div class="step broker" data-n="4">
+      <div class="box broker">
+        <div class="box-title">protocol/api/produce.go — DecodeProduceRequest()</div>
+        <pre>ProduceRequest {
+  Acks:    -1       // -1=all ISR, 0=fire&forget, 1=leader only
+  TimeoutMs: 5000
+  Topics: [{
+    Name: "orders"
+    Partitions: [{
+      Index: 0
+      RecordSet: &lt;RecordBatch bytes&gt;  // still raw bytes here
+    }]
+  }]
+}</pre>
+      </div>
+    </div>
+
+    <div class="step broker" data-n="5">
+      <div class="box broker">
+        <div class="box-title">topic/manager.go → topic/partition.go — Append()</div>
+        <pre>topic    = manager.GetTopic("orders")        // map lookup
+partition = topic.GetPartition(0)             // map lookup
+
+// ISR check for acks=-1 (all replicas must confirm)
+// single broker: isr=[leaderID only] → loop exits immediately
+baseOffset, err = partition.Append(batch)
+
+// partition.Append():
+//   1. log.Append(batch)       ← delegates to storage
+//   2. replicaLEOs[leaderID]   ← update leader's own LEO
+//   3. advanceHighWatermark()  ← single broker: HW = LEO immediately</pre>
+      </div>
+    </div>
+
+    <div class="step storage" data-n="6">
+      <div class="box storage">
+        <div class="box-title">storage/log.go — Append()</div>
+        <pre>// Assign offset
+batch.BaseOffset = l.nextOffset   // e.g. 100
+
+// Roll segment?  (pre-write check → soft limit)
+if activeSegment.Size() >= maxSegmentBytes(1GB):
+    activeSegment.Sync()
+    createSegment(nextOffset)  // new .log/.index/.timeindex files
+
+// Delegate to segment
+activeSegment.Append(batch)
+
+// Advance LEO
+l.nextOffset = 100 + len(batch.Records)  // e.g. 103 for 3 records</pre>
+      </div>
+    </div>
+
+    <div class="step storage" data-n="7">
+      <div class="box storage">
+        <div class="box-title">storage/segment.go — Append()</div>
+        <pre>data     := batch.Encode()          // RecordBatch → []byte
+position := s.size                  // byte offset BEFORE write (e.g. 4096)
+
+n, _ := s.logFile.Write(data)      // O_APPEND: atomic seek-to-EOF + write
+s.size += int64(n)                  // update in-memory size
+
+// Index every IndexInterval(4096) bytes
+if position % 4096 == 0 || position == 0 {
+    index.Append(batch.BaseOffset, position)   // → .index file
+    timeIndex.Append(batch.MaxTimestamp, ...)  // → .timeindex file
+}</pre>
+      </div>
+    </div>
+
+    <div class="step storage" data-n="8">
+      <div class="box storage">
+        <div class="box-title">storage/index.go — Index.Append()</div>
+        <pre>// e.g. offset=100, position=4096
+relOff  := offset - baseOffset  // 100 - 0 = 100
+
+// Write entry at: header(8) + entries*8
+entry[0:4] = uint32(100)        // relativeOffset
+entry[4:8] = uint32(4096)       // filePosition
+file.WriteAt(entry, 8 + entries*8)   // pwrite(), no O_APPEND effect
+
+entries++                        // now entries = 2
+
+// Update count header (write-then-count = stale-low on crash = safe)
+header[0:8] = uint64(2)
+file.WriteAt(header, 0)         // position 0, always</pre>
+      </div>
+    </div>
+
+    <div class="step net" data-n="9">
+      <div class="box net">
+        <div class="box-title">Response sent back to producer</div>
+        <pre>ProduceResponse {
+  Topics: [{
+    Name: "orders"
+    Partitions: [{
+      Index: 0
+      ErrorCode: 0           // success
+      BaseOffset: 100        // first offset assigned to this batch
+      LogAppendTimeMs: now
+      LogStartOffset: 0
+    }]
+  }]
+}</pre>
+        <p style="margin-top:8px">Correlation ID is echoed so the producer matches this response to its outstanding request (pipelining support).</p>
+      </div>
+    </div>
+  </div>
+
+  <h3>Disk State After Write</h3>
+  <div class="cols">
+    <div>
+      <div class="box storage">
+        <div class="box-title">.log file (00000000000000000000.log)</div>
+        <pre>Byte  0–11:  batchA header  [baseOffset:8][len:4]
+Byte 12–49:  batchA body   (attributes, records…)
+Byte 50–61:  batchB header
+Byte 62–99:  batchB body
+…</pre>
+      </div>
+    </div>
+    <div>
+      <div class="box index">
+        <div class="box-title">.index file (sparse)</div>
+        <pre>Byte  0–7:   header  [count: uint64 = 1]
+Byte  8–11:  entry0  [relOff: uint32 = 0]
+Byte 12–15:  entry0  [pos:    uint32 = 0]
+Byte 16–…:   zeros   (pre-allocated 10 MB)</pre>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ═══════════════════════════════ READ PATH ════════════════════════════════ -->
+<section id="read">
+  <h2>Read Path — FetchRequest Flow</h2>
+  <p>The fetch path includes a <strong>long-poll loop</strong>: if the consumer asks for more data than is available, the broker waits up to <code>maxWaitMs</code> rather than returning empty immediately.</p>
+
+  <div class="flow">
+    <div class="step net" data-n="1">
+      <div class="box net">
+        <div class="box-title">Consumer sends FetchRequest</div>
+        <pre>FetchRequest {
+  MaxWaitMs:  500         // broker holds connection up to 500ms
+  MinBytes:   1           // return as soon as ≥1 byte available
+  MaxBytes:   52428800    // 50 MB cap
+  Topics: [{
+    Name: "orders"
+    Partitions: [{
+      PartitionIndex: 0
+      FetchOffset:    42    // "give me records starting at offset 42"
+      PartitionMaxBytes: 1048576  // 1 MB per partition
+    }]
+  }]
+}</pre>
+      </div>
+    </div>
+
+    <div class="step broker" data-n="2">
+      <div class="box broker">
+        <div class="box-title">broker/handler.go — handleFetch() — the long-poll loop</div>
+        <pre>deadline := time.Now().Add(time.Duration(req.MaxWaitMs) * time.Millisecond)
+
+for {
+    response, totalBytes = buildFetchResponse(req)
+
+    // Return immediately if:
+    if totalBytes >= req.MinBytes { break }      // enough data
+    if time.Now().After(deadline) { break }      // timeout
+
+    // Otherwise: wait a moment and try again
+    time.Sleep(5 * time.Millisecond)
+}
+
+writeResponse(conn, correlationID, response)</pre>
+        <div class="callout info">
+          <strong>When does it return immediately?</strong> If <code>fetchOffset == partition.LEO()</code> (consumer is at the tip), <code>partition.Read()</code> returns empty. The loop keeps sleeping until either new data is produced or <code>maxWaitMs</code> expires. This is Kafka's push-via-poll mechanism.
+        </div>
+      </div>
+    </div>
+
+    <div class="step broker" data-n="3">
+      <div class="box broker">
+        <div class="box-title">broker/handler.go — buildFetchResponse()</div>
+        <pre>for each topic/partition in request:
+    partition = topicManager.GetPartition(name, id)
+
+    // Boundary check
+    if fetchOffset < partition.LogStartOffset():
+        → ErrorCode = OFFSET_OUT_OF_RANGE  // consumer too far behind
+
+    if fetchOffset >= partition.HighWatermark():
+        → return empty records (consumer is at tip)
+
+    batches = partition.Read(fetchOffset, partitionMaxBytes)
+    → collect into response</pre>
+        <div class="callout bad">
+          <tag class="gap">GAP</tag> <strong>HighWatermark filter:</strong> In real Kafka, consumers can only read up to <code>HighWatermark</code> (committed = all ISR confirmed). This broker returns all records up to LEO, so uncommitted replicated data is visible. Safe for single-broker but wrong for multi-broker.
+        </div>
+      </div>
+    </div>
+
+    <div class="step storage" data-n="4">
+      <div class="box storage">
+        <div class="box-title">topic/partition.go → storage/log.go — Read()</div>
+        <pre>// partition.Read() delegates to:
+log.Read(startOffset=42, maxBytes=1048576)
+
+// log.Read():
+segIdx := findSegment(42)
+// findSegment(): binary search over segment base offsets
+//   segments = [{base:0}, {base:1000}, {base:2000}]
+//   42 is in segment[0] (base=0 ≤ 42 < 1000)
+//   → segIdx = 0
+
+// Read from segment 0 (and continue to segment 1, 2... until maxBytes)
+for i := segIdx; i &lt; len(segments) &amp;&amp; bytesRead &lt; maxBytes; i++:
+    batches = segments[i].Read(startOffset, remaining)
+    collect batches</pre>
+      </div>
+    </div>
+
+    <div class="step storage" data-n="5">
+      <div class="box storage">
+        <div class="box-title">storage/segment.go — Read() — index lookup + forward scan</div>
+        <pre>// Step A: index.Lookup(42) → binary search on relativeOffsets
+//   relOff = 42 - baseOffset(0) = 42
+//   Index entries: [(relOff=0, pos=0), (relOff=512, pos=4096)]
+//   Binary search: largest relOff ≤ 42 → entry0 → pos = 0
+//   (The index is SPARSE: offset 42 has no direct index entry)
+
+position := 0   // start scanning from file position 0
+
+// Step B: forward scan
+for position &lt; s.size:
+    header = ReadAt(position, 12)     // [baseOffset:8][batchLen:4]
+    batchLen    = header[8:12]
+    totalSize   = 12 + batchLen
+
+    if bytesRead + totalSize > maxBytes: break
+
+    batchData = ReadAt(position, totalSize)
+    batch     = DecodeRecordBatch(batchData)
+
+    // Filter: skip batches entirely before startOffset (sparse index side-effect)
+    lastOff = batch.BaseOffset + len(batch.Records) - 1
+    if lastOff >= 42:          // ← keep this batch
+        batches = append(batches, batch)
+        bytesRead += totalSize
+
+    position += totalSize</pre>
+      </div>
+    </div>
+
+    <div class="step net" data-n="6">
+      <div class="box net">
+        <div class="box-title">FetchResponse sent to consumer</div>
+        <pre>FetchResponse {
+  ThrottleTimeMs: 0
+  Topics: [{
+    Name: "orders"
+    Partitions: [{
+      PartitionIndex:  0
+      ErrorCode:       0
+      HighWatermark:   150       // consumer can read up to here
+      LastStableOffset: 150      // = HW (no transactions in this broker)
+      LogStartOffset:  0
+      RecordSet: &lt;batches binary encoded&gt;
+    }]
+  }]
+}</pre>
+      </div>
+    </div>
+  </div>
+
+  <h3>Why the forward scan? (Sparse Index explained)</h3>
+  <div class="cols">
+    <div class="box index">
+      <div class="box-title">Index state (IndexInterval = 4096 bytes)</div>
+      <pre>entry0: relOff=0,   pos=0      ← written when segment was new
+entry1: relOff=512, pos=4096   ← written after 4096 bytes of log data
+entry2: relOff=950, pos=8192   ← ...
+
+Lookup(offset=42):
+  relOff target = 42
+  Binary search → largest relOff ≤ 42 → entry0 (relOff=0)
+  Returns pos=0
+
+Scan from pos=0:
+  batch at offset 0–49   → lastOff=49 ≥ 42? YES → include
+  batch at offset 50–99  → include
+  ...until maxBytes</pre>
+    </div>
+    <div>
+      <div class="callout info">
+        <strong>Key insight:</strong> The index doesn't have an entry for every offset — only one per 4096 bytes of log data. So to fetch offset 42, we jump to the nearest indexed position (pos=0 for offset 0) and scan forward. This is a deliberate design tradeoff: tiny index file (1 entry per 4 KB) at the cost of a short forward scan (at most 4096 bytes / smallest-batch-size reads).
+      </div>
+      <div class="callout bad" style="margin-top:12px">
+        <tag class="bug">BUG</tag> <strong>Indexing condition:</strong> <code>position % 4096 == 0</code> only fires when the cumulative file size happens to be a multiple of 4096. Real Kafka tracks <em>bytes written since last index entry</em> separately. This broker writes far fewer index entries than intended, so forward scans start from pos=0 almost always.
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ═══════════════════════════════ STORAGE LAYOUT ══════════════════════════ -->
+<section id="storage">
+  <h2>Storage File Layouts (Byte Level)</h2>
+  <p>Three files per segment. All use big-endian encoding.</p>
+
+  <h3>.log file — 00000000000000000000.log</h3>
+  <div class="file-layout">
+    <div class="byte-row"><div class="byte-label">Byte 0–7</div><div class="byte-val byte-log"><strong>baseOffset</strong> <span class="desc">int64 — absolute offset of first record in this batch</span></div></div>
+    <div class="byte-row"><div class="byte-label">Byte 8–11</div><div class="byte-val byte-log"><strong>batchLength</strong> <span class="desc">int32 — byte count of everything that follows (to end of batch)</span></div></div>
+    <div class="byte-row"><div class="byte-label">Byte 12–15</div><div class="byte-val byte-log"><strong>partitionLeaderEpoch</strong> <span class="desc">int32 — increments on leader change</span></div></div>
+    <div class="byte-row"><div class="byte-label">Byte 16</div><div class="byte-val byte-log"><strong>magic</strong> <span class="desc">int8 = 2  (RecordBatch format v2)</span></div></div>
+    <div class="byte-row"><div class="byte-label">Byte 17–20</div><div class="byte-val byte-log"><strong>crc</strong> <span class="desc">uint32 CRC32C of bytes 21 onward — this broker uses CRC32 IEEE (gap)</span></div></div>
+    <div class="byte-row"><div class="byte-label">Byte 21–22</div><div class="byte-val byte-log"><strong>attributes</strong> <span class="desc">int16 — bit 0-2: compression, bit 3: timestampType, bit 5: isControl</span></div></div>
+    <div class="byte-row"><div class="byte-label">Byte 23–26</div><div class="byte-val byte-log"><strong>lastOffsetDelta</strong> <span class="desc">int32 — (lastOffset - baseOffset), used to compute batch span</span></div></div>
+    <div class="byte-row"><div class="byte-label">Byte 27–34</div><div class="byte-val byte-log"><strong>baseTimestamp</strong> <span class="desc">int64 — ms since epoch for first record</span></div></div>
+    <div class="byte-row"><div class="byte-label">Byte 35–42</div><div class="byte-val byte-log"><strong>maxTimestamp</strong> <span class="desc">int64 — ms since epoch for latest record (used by timeindex)</span></div></div>
+    <div class="byte-row"><div class="byte-label">Byte 43–50</div><div class="byte-val byte-log"><strong>producerId</strong> <span class="desc">int64 — for idempotent producers (-1 if not idempotent)</span></div></div>
+    <div class="byte-row"><div class="byte-label">Byte 51–52</div><div class="byte-val byte-log"><strong>producerEpoch</strong> <span class="desc">int16</span></div></div>
+    <div class="byte-row"><div class="byte-label">Byte 53–56</div><div class="byte-val byte-log"><strong>baseSequence</strong> <span class="desc">int32 — for dedup (checked against ProducerStateManager)</span></div></div>
+    <div class="byte-row"><div class="byte-label">Byte 57–60</div><div class="byte-val byte-log"><strong>recordsCount</strong> <span class="desc">int32 — number of records in this batch</span></div></div>
+    <div class="byte-row"><div class="byte-label">Byte 61–N</div><div class="byte-val byte-log"><strong>records[]</strong> <span class="desc">varint-length prefixed: attributes(1) offsetDelta(varint) timestampDelta(varint) key value headers</span></div></div>
+    <div class="byte-row"><div class="byte-label">Byte N+1–…</div><div class="byte-val byte-log" style="opacity:.5"><em>next RecordBatch starts here</em></div></div>
+  </div>
+
+  <h3>.index file — 00000000000000000000.index</h3>
+  <div class="callout good"><tag class="fix">FIXED Q16</tag> 8-byte count header stores valid entry count. Eliminates the pre-allocation bug where 10 MB of zeros = 1.3M fake entries on restart.</div>
+  <div class="file-layout">
+    <div class="byte-row"><div class="byte-label">Byte 0–7</div><div class="byte-val byte-new"><strong>count header</strong> <span class="desc">uint64 big-endian — number of valid entries. Written on Append + Close + TruncateTo.</span></div></div>
+    <div class="byte-row"><div class="byte-label">Byte 8–11</div><div class="byte-val byte-idx"><strong>entry0.relativeOffset</strong> <span class="desc">uint32 = absoluteOffset − baseOffset  (e.g. 0)</span></div></div>
+    <div class="byte-row"><div class="byte-label">Byte 12–15</div><div class="byte-val byte-idx"><strong>entry0.filePosition</strong> <span class="desc">uint32 — byte position in .log file  (e.g. 0)</span></div></div>
+    <div class="byte-row"><div class="byte-label">Byte 16–19</div><div class="byte-val byte-idx"><strong>entry1.relativeOffset</strong> <span class="desc">uint32  (e.g. 512 — written after 4096 bytes of log)</span></div></div>
+    <div class="byte-row"><div class="byte-label">Byte 20–23</div><div class="byte-val byte-idx"><strong>entry1.filePosition</strong> <span class="desc">uint32  (e.g. 4096)</span></div></div>
+    <div class="byte-row"><div class="byte-label">Byte 24–…</div><div class="byte-val byte-zero">zeros — pre-allocated to maxIndexBytes (10 MB). Sparse file: no physical disk blocks used.</div></div>
+  </div>
+  <div class="callout"><strong>Entry write formula:</strong> <code>writePos = IndexHeaderSize(8) + entries × IndexEntrySize(8)</code><br>
+  <strong>Read formula:</strong> <code>readPos = 8 + mid × 8</code>  (mid from binary search)</div>
+
+  <h3>.timeindex file — 00000000000000000000.timeindex</h3>
+  <div class="file-layout">
+    <div class="byte-row"><div class="byte-label">Byte 0–7</div><div class="byte-val byte-new"><strong>count header</strong> <span class="desc">uint64 big-endian — same pattern as .index</span></div></div>
+    <div class="byte-row"><div class="byte-label">Byte 8–15</div><div class="byte-val" style="background:rgba(167,139,250,.12);border:1px solid rgba(167,139,250,.3)"><strong>entry0.timestamp</strong> <span class="desc">int64 — maxTimestamp of the indexed batch (ms since epoch)</span></div></div>
+    <div class="byte-row"><div class="byte-label">Byte 16–19</div><div class="byte-val" style="background:rgba(167,139,250,.12);border:1px solid rgba(167,139,250,.3)"><strong>entry0.relativeOffset</strong> <span class="desc">uint32 — baseOffset of that batch relative to segment base</span></div></div>
+    <div class="byte-row"><div class="byte-label">Byte 20–27</div><div class="byte-val" style="background:rgba(167,139,250,.12);border:1px solid rgba(167,139,250,.3)"><strong>entry1.timestamp</strong> <span class="desc">int64</span></div></div>
+    <div class="byte-row"><div class="byte-label">Byte 28–31</div><div class="byte-val" style="background:rgba(167,139,250,.12);border:1px solid rgba(167,139,250,.3)"><strong>entry1.relativeOffset</strong> <span class="desc">uint32</span></div></div>
+    <div class="byte-row"><div class="byte-label">Byte 32–…</div><div class="byte-val byte-zero">zeros — pre-allocated</div></div>
+  </div>
+  <p>Used by <code>ListOffsets</code> with a timestamp argument to find the first offset at or after a given time. Binary search on <code>timestamp</code> field.</p>
+
+  <h3>Segment directory example</h3>
+  <div class="box storage"><pre>data/orders-0/
+  00000000000000000000.log        ← Segment 0: records 0–999
+  00000000000000000000.index      ← sparse offset index for segment 0
+  00000000000000000000.timeindex  ← timestamp index for segment 0
+  00000000000000001000.log        ← Segment 1: records 1000–1999
+  00000000000000001000.index
+  00000000000000001000.timeindex
+  00000000000000002000.log        ← Active segment: records 2000–now
+  00000000000000002000.index
+  00000000000000002000.timeindex</pre>
+    <p style="margin-top:8px">20-digit zero-padded filenames ensure <strong>alphabetical sort == numerical sort</strong>. <code>os.ReadDir()</code> returns them alphabetically → already in offset order before <code>sort.Slice</code> runs.</p>
+  </div>
+</section>
+
+<!-- ═══════════════════════════════ INDEX OPS ════════════════════════════════ -->
+<section id="index">
+  <h2>Index Operations</h2>
+
+  <h3>Lookup — Binary Search (interactive)</h3>
+  <p>Click <strong>Next Step</strong> to walk through a binary search for <strong>offset 42</strong> in a segment with baseOffset=0.</p>
+  <p style="font-size:12px;margin-bottom:16px">Index entries shown as <code>relativeOffset → filePosition</code>. We want the largest relOff ≤ 42.</p>
+
+  <div class="bsearch">
+    <div class="array-row" id="bs-array"></div>
+    <div class="bs-controls">
+      <button class="bs-btn" onclick="bsReset()">↺ Reset</button>
+      <button class="bs-btn" onclick="bsNext()">Next Step →</button>
+      <span id="bs-status" style="font-size:13px;color:var(--muted)">left=0, right=7, target relOff=42</span>
+    </div>
+    <div class="bs-log" id="bs-log">Binary search log will appear here…</div>
+  </div>
+
+  <hr class="div">
+  <h3>TruncateTo — Binary Search + File Truncation</h3>
+  <p>Called by <code>Segment.TruncateToOffset(offset)</code> after the log file is already truncated. Removes index entries at or after the target offset.</p>
+  <div class="flow">
+    <div class="step index" data-n="1">
+      <div class="box index">
+        <div class="box-title">Binary search: find first entry with relOff ≥ target</div>
+        <pre>target relOff = offset - baseOffset   // e.g. offset=1750, base=1000 → relOff=750
+
+left, right := 0, idx.entries         // e.g. entries = 8
+for left &lt; right:
+    mid = (left + right) / 2          // this is the first-occurrence binary search
+    if entry[mid].relOff &lt; 750:
+        left = mid + 1
+    else:
+        right = mid
+
+newEntries := left                     // everything before left is KEPT</pre>
+      </div>
+    </div>
+    <div class="step index" data-n="2">
+      <div class="box index">
+        <div class="box-title">Persist new count and truncate file</div>
+        <pre>// Write new count to header
+countBuf = uint64(newEntries)
+file.WriteAt(countBuf, 0)              // position 0
+
+idx.entries = newEntries
+
+// Shrink the index file
+newSize = IndexHeaderSize + newEntries * IndexEntrySize
+//       = 8 + newEntries * 8
+file.Truncate(newSize)                 // removes trailing entries from disk</pre>
+      </div>
+    </div>
+    <div class="step storage" data-n="3">
+      <div class="box storage">
+        <div class="box-title">Return to Segment.TruncateToOffset() — already done</div>
+        <pre>// logFile.Truncate(truncateAt) was called BEFORE index.TruncateTo()
+// s.size = truncateAt was set
+// index is now truncated
+// → Segment is consistent: log + index both point to same data boundary
+
+// Return to Log.Truncate():
+l.nextOffset = offset           // next write uses this offset
+l.activeSegment = trimmedSeg   // this is now the active segment</pre>
+      </div>
+    </div>
+  </div>
+
+  <hr class="div">
+  <h3>Segment.Read() — Forward Scan Detail</h3>
+  <div class="box index">
+    <div class="box-title">Why we must scan forward after the index lookup</div>
+    <pre>Index entry:   relOff=0 → pos=0     (only entry for offsets 0–511)
+Fetch offset:  42
+
+After Lookup(42) → pos=0, we scan from position 0:
+
+  pos=0:   batch.BaseOffset=0,  records=[0,1,2,...,9]   → lastOff=9  ≥ 42? NO → skip
+  pos=80:  batch.BaseOffset=10, records=[10,...,19]      → lastOff=19 ≥ 42? NO → skip
+  pos=160: batch.BaseOffset=20, records=[20,...,29]      → lastOff=29 ≥ 42? NO → skip
+  pos=240: batch.BaseOffset=30, records=[30,...,39]      → lastOff=39 ≥ 42? NO → skip
+  pos=320: batch.BaseOffset=40, records=[40,41,42,43,44] → lastOff=44 ≥ 42? YES → INCLUDE
+  pos=400: batch.BaseOffset=45, ...                      → INCLUDE
+  ...
+
+The consumer receives batches starting from offset 40 (the batch containing 42).
+The consumer must then skip records 40 and 41 client-side if it only wants 42+.</pre>
+  </div>
+</section>
+
+<!-- ═══════════════════════════════ CONSUMER GROUP ══════════════════════════ -->
+<section id="consumer">
+  <h2>Consumer Group Protocol</h2>
+  <p>Groups move through 5 states managed by <code>internal/coordinator/group.go</code>.</p>
+
+  <h3>State Machine</h3>
+  <div style="overflow-x:auto;padding:8px 0">
+    <div class="states">
+      <div><div class="state">Empty</div><div class="state-label">No members<br>Offsets may exist</div></div>
+      <div class="state-arrow">→</div>
+      <div><div class="state">PreparingRebalance</div><div class="state-label">Waiting for all<br>members to join</div></div>
+      <div class="state-arrow">→</div>
+      <div><div class="state">CompletingRebalance</div><div class="state-label">Leader sends<br>assignments</div></div>
+      <div class="state-arrow">→</div>
+      <div><div class="state">Stable</div><div class="state-label">Heartbeats running<br>assignments active</div></div>
+    </div>
+    <div style="margin-top:8px;display:flex;align-items:center;gap:8px">
+      <div class="state" style="font-size:11px;padding:6px 12px">Dead</div>
+      <span style="color:var(--muted);font-size:12px">← triggered by all members leaving or session timeout</span>
+    </div>
+  </div>
+
+  <h3>Full Rebalance Sequence</h3>
+  <div class="flow">
+    <div class="step broker" data-n="1">
+      <div class="box coord">
+        <div class="box-title">Consumer A: FindCoordinator</div>
+        <pre>→ always returns self (single broker)
+← host:localhost, port:9092, nodeId:1</pre>
+      </div>
+    </div>
+    <div class="step broker" data-n="2">
+      <div class="box coord">
+        <div class="box-title">Consumer A: JoinGroup</div>
+        <pre>Request: groupId="my-group", memberId="", protocols=[{range, sticky}]
+
+Coordinator:
+  group.state = PreparingRebalance
+  memberId = generated UUID ("consumer-A-uuid")
+  
+  // This broker immediately transitions (no rebalanceDelayMs wait)
+  // Real Kafka waits for all members to join before assigning leader
+  
+  group.state = CompletingRebalance
+  leader = "consumer-A-uuid"   // BUG: LAST joiner becomes leader, not first
+
+Response: memberId="consumer-A-uuid", leaderId="consumer-A-uuid",
+          generationId=1, members=[{memberId, metadata}]</pre>
+        <div class="callout bad"><tag class="bug">BUG</tag> Leader should be the <strong>first</strong> member to join. This broker assigns the last joiner as leader.</div>
+      </div>
+    </div>
+    <div class="step broker" data-n="3">
+      <div class="box coord">
+        <div class="box-title">Consumer A (leader): SyncGroup — sends partition assignments</div>
+        <pre>// Leader consumer computes assignment client-side using "range" protocol
+// Sends assignments for all members to the coordinator
+
+SyncGroupRequest:
+  assignments = [{memberId:"consumer-A-uuid", partitions:[0,1,2]}]
+
+Coordinator:
+  stores assignments per member
+  group.state = Stable
+  generationId = 1
+
+Response: assignment for this member = partitions [0,1,2]</pre>
+      </div>
+    </div>
+    <div class="step broker" data-n="4">
+      <div class="box coord">
+        <div class="box-title">Heartbeat loop (every session.timeout.ms/3)</div>
+        <pre>HeartbeatRequest: groupId, generationId, memberId
+← HeartbeatResponse: errorCode=0 (NONE = still stable)
+                      errorCode=27 (REBALANCE_IN_PROGRESS = rejoin needed)
+
+Session timeout checker (background goroutine):
+  every 5s: for each group member:
+    if time.Since(lastHeartbeat) > sessionTimeoutMs:
+        remove member → trigger rebalance</pre>
+      </div>
+    </div>
+    <div class="step broker" data-n="5">
+      <div class="box coord">
+        <div class="box-title">Committing offsets (OffsetCommit API 8)</div>
+        <pre>OffsetCommitRequest:
+  groupId="my-group", generationId=1
+  topics=[{orders, partitions=[{0, offset=150, metadata=""}]}]
+
+OffsetManager:
+  offsets["my-group"]["orders"][0] = {Offset:150, Metadata:""}
+  appends to consumer-offsets.wal (JSON line, O_APPEND, no fsync)
+←  OffsetCommitResponse: errorCode=0</pre>
+        <div class="callout bad"><tag class="gap">GAP</tag> WAL is never compacted. No fsync → last offsets lost on power failure.</div>
+      </div>
+    </div>
+    <div class="step broker" data-n="6">
+      <div class="box coord">
+        <div class="box-title">FetchOffset (OffsetFetch API 9)</div>
+        <pre>OffsetFetchRequest: groupId="my-group", topics=[{orders, [0]}]
+← offset=150   // read from in-memory offsets map (replayed from WAL on startup)</pre>
+      </div>
+    </div>
+  </div>
+</section>
+
+</main>
+
+<script>
+// ── Tab switching ────────────────────────────────────
+function show(id) {
+  document.querySelectorAll('section').forEach(s => s.classList.remove('active'));
+  document.querySelectorAll('nav button').forEach(b => b.classList.remove('active'));
+  document.getElementById(id).classList.add('active');
+  event.currentTarget.classList.add('active');
+}
+
+// ── Binary search interactive viz ───────────────────
+const BS_ENTRIES = [
+  {relOff: 0,   pos: 0},
+  {relOff: 50,  pos: 400},
+  {relOff: 100, pos: 800},
+  {relOff: 200, pos: 1600},
+  {relOff: 350, pos: 2800},
+  {relOff: 512, pos: 4096},
+  {relOff: 700, pos: 5600},
+  {relOff: 900, pos: 7200},
+];
+const BS_TARGET = 42; // relOff we're looking for (largest ≤ target)
+
+let bsLeft, bsRight, bsResult, bsDone, bsLog;
+
+function bsReset() {
+  bsLeft = 0;
+  bsRight = BS_ENTRIES.length - 1;
+  bsResult = 0;
+  bsDone = false;
+  bsLog = [];
+  renderBs();
+  document.getElementById('bs-status').textContent =
+    `left=${bsLeft}, right=${bsRight}, target relOff=${BS_TARGET}`;
+  document.getElementById('bs-log').textContent = 'Binary search log will appear here…';
+}
+
+function bsNext() {
+  if (bsDone) { bsReset(); return; }
+  if (bsLeft > bsRight) {
+    bsDone = true;
+    bsLog.push(`✓ Done. Largest relOff ≤ ${BS_TARGET} → filePosition = ${bsResult}`);
+    document.getElementById('bs-status').textContent =
+      `FOUND: filePosition=${bsResult} → scan .log from there. Press Reset to restart.`;
+    renderBs('done');
+    document.getElementById('bs-log').textContent = bsLog.join('\n');
+    return;
+  }
+  const mid = Math.floor((bsLeft + bsRight) / 2);
+  const e = BS_ENTRIES[mid];
+  if (e.relOff <= BS_TARGET) {
+    bsLog.push(`Step: mid=${mid}, entry.relOff=${e.relOff} ≤ ${BS_TARGET} → result=pos:${e.pos}, left=${mid+1}`);
+    bsResult = e.pos;
+    bsLeft = mid + 1;
+  } else {
+    bsLog.push(`Step: mid=${mid}, entry.relOff=${e.relOff} > ${BS_TARGET} → right=${mid-1}`);
+    bsRight = mid - 1;
+  }
+  document.getElementById('bs-status').textContent =
+    `left=${bsLeft}, right=${bsRight}, result so far: pos=${bsResult}`;
+  document.getElementById('bs-log').textContent = bsLog.join('\n');
+  renderBs(mid, bsLeft, bsRight);
+}
+
+function renderBs(mid, left, right, done) {
+  const arr = document.getElementById('bs-array');
+  arr.innerHTML = '';
+  BS_ENTRIES.forEach((e, i) => {
+    const cell = document.createElement('div');
+    cell.className = 'cell';
+    if (done === 'done' && e.pos === bsResult) cell.classList.add('found');
+    else if (i === mid) cell.classList.add('mid');
+    else if (typeof left !== 'undefined' && i >= left && i <= right) cell.classList.add('left');
+    else if (typeof left !== 'undefined') cell.classList.add('gone');
+    cell.innerHTML = `<span class="cidx">[${i}]</span><span class="cval">${e.relOff}→${e.pos}</span>`;
+    arr.appendChild(cell);
+  });
+}
+
+bsReset();
+</script>
+</body>
+</html>
